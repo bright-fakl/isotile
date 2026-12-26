@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 Bounds = tuple[float, float, float, float]
 Outline = Literal["straight", "curved"] | None
 _MIN_OVERLAP = 1e-9  # smallest overlap area counted by cover, as a fraction of the tile area
+_CHUNK_POINTS = 200_000  # outline points that cover processes at once, which bounds its temporary memory
 Array = NDArray[np.float64]
 IntArray = NDArray[np.int64]
 
@@ -541,11 +542,12 @@ class IsohedralTiling:
         -----
         A tile that only touches the rectangle at a point or along an edge is not included. The overlap area must
         exceed ``1e-9`` times the tile area, which separates real overlaps from rounding errors at contacts. The
-        test is exact for any simple polygon, convex or not: after a bounding-box prefilter the polygon is clipped
-        against the four sides of the rectangle (Sutherland-Hodgman, vectorized over the tiles) and the area of
-        the result is measured. With ``outline="curved"`` the polygon is the sampled curved outline; the prefilter
-        is the bounding box of the convex hull of the outline; tiles whose hull lies inside the rectangle are kept
-        without clipping, so only the tiles along the boundary of the rectangle are clipped.
+        test is exact for any simple polygon, convex or not. Tiles whose polygon lies inside the rectangle are kept,
+        and tiles whose bounding box misses it are dropped. The polygons of the other tiles are clipped against the
+        four sides of the rectangle (Sutherland-Hodgman, vectorized over the tiles) and the area of the result is
+        measured. With ``outline="curved"`` the polygon is the sampled curved outline, and its bounding box is that
+        of the convex hull of the outline. The tiles of the lattice are tested in chunks, so the temporary memory
+        does not grow with the size of the rectangle.
         """
         x0, y0, x1, y1 = (float(b) for b in bounds)
         if not (x1 > x0 and y1 > y0 and math.isfinite(x1 - x0) and math.isfinite(y1 - y0)):
@@ -559,41 +561,28 @@ class IsohedralTiling:
         proto += self._cell_coordinates(self._aspects[:, None, :, 2])
         lo = np.floor(corners.min(axis=0) - proto.max(axis=(0, 1))).astype(np.int64)
         hi = np.ceil(corners.max(axis=0) - proto.min(axis=(0, 1))).astype(np.int64)
-        i, j = np.meshgrid(np.arange(lo[0], hi[0] + 1), np.arange(lo[1], hi[1] + 1), indexing="ij")
-        tiles = self.tiles(*_with_aspects(np.stack([i.ravel(), j.ravel()], axis=1), self.type.n_aspects))
-        v = tiles.vertices()
         if curved:
             from scipy.spatial import ConvexHull
 
-            hull = base[ConvexHull(base).vertices]  # the bounding box of the hull is that of the curves
-            v = np.einsum("nij,vj->nvi", tiles.transforms[:, :, :2], hull) + tiles.transforms[:, None, :, 2]
-        candidate = (
-            (v[:, :, 0].max(axis=1) > x0)
-            & (v[:, :, 0].min(axis=1) < x1)
-            & (v[:, :, 1].max(axis=1) > y0)
-            & (v[:, :, 1].min(axis=1) < y1)
-        )
-        keep = np.zeros(len(tiles), dtype=bool)
-        # areas are measured relative to the center of the region: the rounding error of the clipped areas grows
-        # with the square of the distance from the origin and would otherwise drop tiles far from it
-        center = np.array([(x0 + x1) / 2.0, (y0 + y1) / 2.0])
-        local = (x0 - center[0], y0 - center[1], x1 - center[0], y1 - center[1])
-        if curved:
-            # tiles whose hull lies inside the rectangle overlap it; only the others need the clipping, in chunks
-            inside = (
-                (v[:, :, 0].min(axis=1) >= x0)
-                & (v[:, :, 0].max(axis=1) <= x1)
-                & (v[:, :, 1].min(axis=1) >= y0)
-                & (v[:, :, 1].max(axis=1) <= y1)
-            )
-            keep[inside] = True
-            edge = np.flatnonzero(candidate & ~inside)
-            for chunk in np.array_split(edge, max(1, len(edge) * len(base) // 200_000)):
-                area = _overlap_area(tiles.select(chunk).outlines() - center, local)
-                keep[chunk] = area > _MIN_OVERLAP * self.area
+            extremes = base[ConvexHull(base).vertices]  # the bounding box of the hull is that of the curves
         else:
-            keep[candidate] = _overlap_area(v[candidate] - center, local) > _MIN_OVERLAP * self.area
-        return tiles.select(keep)
+            extremes = base
+        # the tiles of the cell range, numbered by u, then v, then aspect
+        n_u, n_v = (int(n) for n in hi - lo + 1)
+        n_aspects = self.type.n_aspects
+        total = n_u * n_v * n_aspects
+        step = max(1, _CHUNK_POINTS // len(base))
+        selected = []
+        for start in range(0, total, step):
+            cell, aspect = np.divmod(np.arange(start, min(start + step, total)), n_aspects)
+            tiles = self.tiles(np.stack(np.divmod(cell, n_v), axis=1) + lo, aspect)
+            selected.append(tiles.select(_overlapping(tiles, (x0, y0, x1, y1), extremes, curved)))
+        return TileSet(
+            self,
+            np.concatenate([t.cell for t in selected]),
+            np.concatenate([t.aspect for t in selected]),
+            np.concatenate([t.transforms for t in selected]),
+        )
 
     def fill_region(
         self,
@@ -702,14 +691,34 @@ def _checked_parameters(tiling_type: TilingType, value: ArrayLike, curves: Mappi
     return p
 
 
+def _overlapping(tiles: TileSet, bounds: Bounds, extremes: Array, curved: bool) -> NDArray[np.bool_]:
+    """(n,) whether each tile overlaps the rectangle with positive area, see `IsohedralTiling.cover`.
+
+    ``extremes`` are prototile points whose images have the bounding box of the tested polygon of each tile.
+    """
+    x0, y0, x1, y1 = bounds
+    points = np.einsum("nij,vj->nvi", tiles.transforms[:, :, :2], extremes) + tiles.transforms[:, None, :, 2]
+    low, high = points.min(axis=1), points.max(axis=1)
+    keep: NDArray[np.bool_] = (low[:, 0] >= x0) & (high[:, 0] <= x1) & (low[:, 1] >= y0) & (high[:, 1] <= y1)
+    crossing = np.flatnonzero(~keep & (high[:, 0] > x0) & (low[:, 0] < x1) & (high[:, 1] > y0) & (low[:, 1] < y1))
+    if len(crossing):
+        # areas are measured relative to the center of the region: the rounding error of the clipped areas grows
+        # with the square of the distance from the origin and would otherwise drop tiles far from it
+        center = np.array([(x0 + x1) / 2.0, (y0 + y1) / 2.0])
+        local = (x0 - center[0], y0 - center[1], x1 - center[0], y1 - center[1])
+        area = _overlap_area(tiles.select(crossing).outlines(curved) - center, local)
+        keep[crossing] = area > _MIN_OVERLAP * tiles.tiling.area
+    return keep
+
+
 def _overlap_area(polygons: Array, bounds: Bounds) -> Array:
     """(n,) area of the intersection of each simple polygon (n, k, 2) with the rectangle.
 
     Sutherland-Hodgman clipping against the four sides. An edge yields up to two points (the crossing with the
-    side, then its end point); points that are not emitted are replaced by the previous emitted point, which only
-    adds zero-length edges, so all polygons keep a rectangular array. Clipping a non-convex polygon can add edges
-    along the rectangle's sides that enclose no area, so the shoelace area of the result is the area of the
-    intersection.
+    side, then its end point); a zero-length edge yields none. The points of each polygon are moved to the front of
+    a rectangular array that is as wide as the longest polygon, and the shorter ones are filled up with their last
+    point, which only adds zero-length edges. Clipping a non-convex polygon can add edges along the rectangle's
+    sides that enclose no area, so the shoelace area of the result is the area of the intersection.
     """
     x0, y0, x1, y1 = bounds
     points = polygons
@@ -723,11 +732,15 @@ def _overlap_area(polygons: Array, bounds: Bounds) -> Array:
         crossing_point = previous + t[..., None] * (points - previous)
         n, m = side.shape
         emitted = np.stack([crossing_point, points], axis=2).reshape(n, 2 * m, 2)
-        valid = np.stack([crossing, inside], axis=2).reshape(n, 2 * m)
-        alive &= valid.any(axis=1)
-        index = np.maximum.accumulate(np.where(valid, np.arange(2 * m), -1), axis=1)
-        last = index[:, -1:]  # leading gaps take the last emitted point: the polygon is cyclic
-        points = np.take_along_axis(emitted, np.where(index < 0, last, index)[..., None], axis=1)
+        moved = np.any(points != previous, axis=2)
+        valid = np.stack([crossing, inside & moved], axis=2).reshape(n, 2 * m)
+        count = valid.sum(axis=1)
+        alive &= count > 0
+        last = 2 * m - 1 - np.argmax(valid[:, ::-1], axis=1)  # column of the last emitted point of each polygon
+        index = np.repeat(last[:, None], max(int(count.max(initial=0)), 1), axis=1)
+        rows, columns = np.nonzero(valid)
+        index[rows, np.arange(len(rows)) - (np.cumsum(count) - count)[rows]] = columns
+        points = np.take_along_axis(emitted, index[..., None], axis=1)
     x, y = points[..., 0], points[..., 1]
     area: Array = 0.5 * np.abs(np.sum(x * np.roll(y, -1, axis=1) - np.roll(x, -1, axis=1) * y, axis=1))
     return np.where(alive, area, 0.0)

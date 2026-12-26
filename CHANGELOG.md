@@ -5,6 +5,12 @@ All notable changes to isotile are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `cover` and `fill_region` use less temporary memory and time for large regions. The tiles of the lattice are tested in
+  chunks, only tiles along the boundary of the region are clipped, and the clipping no longer doubles the point arrays
+  at each side. The returned tiles are unchanged.
+
 ## [0.1.0] - 2026-10-29
 
 First release. isotile keeps the tiling type numbers (IH1 to IH93) and the parameter format of
