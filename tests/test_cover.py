@@ -200,3 +200,15 @@ def test_invalid_outline():
     for bad in ("rounded", "Straight", 1):
         with pytest.raises(ValueError, match="outline"):
             IsohedralTiling.square().cover((0, 0, 1, 1), outline=bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("outline", ["straight", "curved"])
+def test_cover_does_not_depend_on_the_chunk_size(outline, monkeypatch):
+    tiling = IsohedralTiling.from_preset("puzzle_piece").rotated(20.0)
+    bounds = (1000.0, -3.0, 1007.0, 1.0)
+    reference = tiling.cover(bounds, outline=outline)
+    monkeypatch.setattr("isotile.tiling._CHUNK_POINTS", 1)  # one tile per chunk
+    tiles = tiling.cover(bounds, outline=outline)
+    assert np.array_equal(tiles.cell, reference.cell)
+    assert np.array_equal(tiles.aspect, reference.aspect)
+    assert np.array_equal(tiles.transforms, reference.transforms)
